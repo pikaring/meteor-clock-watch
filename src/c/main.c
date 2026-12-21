@@ -6,7 +6,7 @@
 #define CY 130
 #define CENTER GPoint(CX, CY)
 
-#define BIG_ORBIT 42     // 時の隕石の中心までの距離
+#define BIG_ORBIT 60     // 時の隕石の中心までの距離
 #define MID_ORBIT 80     // 分の隕石の中心までの距離
 #define BIG_R 22
 #define MID_R 16
