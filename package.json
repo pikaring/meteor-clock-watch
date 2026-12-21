@@ -1,7 +1,7 @@
 {
   "name": "meteor-clock",
   "author": "pikaring",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "keywords": [
     "pebble-app"
   ],
@@ -23,7 +23,7 @@
       "media": [
         {
           "type": "font",
-          "name": "FONT_PIXEL_32",
+          "name": "FONT_PIXEL_16",
           "file": "fonts/PressStart2P.ttf",
           "characterRegex": "[0-9:]"
         },
