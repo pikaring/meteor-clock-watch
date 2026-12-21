@@ -12,7 +12,7 @@
 #define MID_R 16
 #define ROCK_N 11
 
-#define SMALL_N 4        // 1分あいだに出る小さい隕石の数
+#define SMALL_N 8        // 1分あいだに出る小さい隕石の数
 #define SMALL_MIN_D 32   // 小さい隕石を置く距離の範囲
 #define SMALL_MAX_D 104
 
@@ -46,9 +46,19 @@ typedef struct {
 } Rock;
 
 typedef struct {
-  Rock rock;
-  int sec;  // 自機がこの秒にこの隕石を向いて撃つ
+  Rock rock;     // rock.c は撃たれる地点
+  int sec;       // 自機がこの秒にこの隕石を向いて撃つ
+  int spawn;     // この秒に画面の端から飛んでくる
+  GPoint from;   // 飛んでくる出発点
 } Small;
+
+enum { VISITOR_NONE = -1, VISITOR_SAUCER, VISITOR_FREIGHTER };
+typedef struct {
+  int kind;
+  int start, dur;  // 横切りはじめる秒と、かかる秒数
+  int y;
+  bool ltr;        // 左から右へ
+} Visitor;
 
 typedef struct {
   int hour, min, sec, yday;
@@ -61,6 +71,7 @@ static GFont s_f16, s_f8;
 static Clock s_now, s_prev;
 static Rock s_big, s_mid, s_old_big, s_old_mid;
 static Small s_small[SMALL_N];
+static Visitor s_visitor = {.kind = VISITOR_NONE};
 static char s_time[8], s_date[12];
 
 enum { TARGET_NONE = 0, TARGET_BIG, TARGET_MID };
@@ -110,20 +121,25 @@ static void make_rocks(const Clock *t, Rock *big, Rock *mid) {
   make_shape(mid, (day + t->hour) * 60 + t->min + 100000u);
 }
 
+// 自機から c へ撃つ弾が、rock をかすめるか
+static bool blocked(GPoint c, const Rock *rock, int margin) {
+  const int vx = c.x - CX, vy = c.y - CY, wx = rock->c.x - CX, wy = rock->c.y - CY;
+  const int len2 = vx * vx + vy * vy;
+  int k = len2 ? (vx * wx + vy * wy) * 100 / len2 : 0;
+  if (k < 0) k = 0;
+  if (k > 100) k = 100;
+  const GPoint q = GPoint(CX + vx * k / 100, CY + vy * k / 100);
+  return dist2(q, rock->c) < (rock->r + margin) * (rock->r + margin);
+}
+
 // 小さい隕石は1分ごとに並べ直す。自機の回る向きの少し先に置く
 static void make_smalls(const Clock *t) {
   const uint32_t key = ((uint32_t)t->yday * 24 + t->hour) * 60 + t->min;
-  int used[SMALL_N];
   for (int i = 0; i < SMALL_N; i++) {
     Small *sm = &s_small[i];
     for (int tries = 0; tries < 80; tries++) {
-      s_seed = (key * 4 + i) * 2246822519u + tries * 97u + 3;
-      const int sec = rnd(4, 46);  // 中・大を撃つ時間とは重ねない
-      bool clash = false;
-      for (int j = 0; j < i; j++) {
-        if (abs(used[j] - sec) < 6) clash = true;
-      }
-      if (clash) continue;
+      s_seed = (key * 8 + i) * 2246822519u + tries * 97u + 3;
+      const int sec = 4 + i * 6 + rnd(0, 2);  // 48秒まで。中・大を撃つ時間とは重ねない
       const int r = rnd(6, 9);
       const int d = rnd(SMALL_MIN_D, SMALL_MAX_D - r);
       const GPoint c = polar(deg(sec * 60 - 25), d);
@@ -131,11 +147,14 @@ static void make_smalls(const Clock *t) {
       if (c.y - r < 34 || c.y + r > 226) continue;
       if (dist2(c, s_big.c) < (r + BIG_R + 6) * (r + BIG_R + 6)) continue;
       if (dist2(c, s_mid.c) < (r + MID_R + 6) * (r + MID_R + 6)) continue;
+      if (blocked(c, &s_big, 4) || blocked(c, &s_mid, 4)) continue;  // 弾が中・大を突き抜けない
       sm->sec = sec;
+      const int life = rnd(8, 14);
+      sm->spawn = sec - life < 0 ? 0 : sec - life;
+      sm->from = polar(deg(sec * 60 + rnd(-500, 500)), 124);
       sm->rock.c = c;
       sm->rock.r = r;
       make_shape(&sm->rock, key * 8 + i + 7);
-      used[i] = sec;
       break;
     }
     if (sm->rock.r == 0) {  // 置けなかったら、自機が撃たない場所（-1 秒）にしておく
@@ -271,8 +290,13 @@ static void draw_points(GContext *ctx, const Rock *rock, int points, int rise) {
 static void draw_smalls(GContext *ctx, int sec, bool ship_free) {
   for (int i = 0; i < SMALL_N; i++) {
     const Small *sm = &s_small[i];
-    if (sm->sec < 0 || sec < sm->sec) {
-      if (sm->sec >= 0) draw_rock(ctx, &sm->rock, COL_SMALL, 1);
+    if (sm->sec < 0 || sec < sm->spawn) continue;
+    if (sec < sm->sec) {  // 飛んでくる途中
+      Rock r = sm->rock;
+      const int k = (sec - sm->spawn) * 100 / (sm->sec - sm->spawn);
+      r.c = GPoint(sm->from.x + (sm->rock.c.x - sm->from.x) * k / 100,
+                   sm->from.y + (sm->rock.c.y - sm->from.y) * k / 100);
+      draw_rock(ctx, &r, COL_SMALL, 1);
       continue;
     }
     if (sec == sm->sec) {
@@ -287,6 +311,61 @@ static void draw_smalls(GContext *ctx, int sec, bool ship_free) {
     } else if (sec == sm->sec + 1) {
       draw_burst(ctx, &sm->rock, 120, GColorWindsorTan, false);
     }
+  }
+}
+
+// ---------- 奥を横切る円盤と貨物船 ----------
+static void make_visitor(const Clock *t) {
+  const uint32_t key = ((uint32_t)t->yday * 24 + t->hour) * 60 + t->min;
+  s_seed = key * 7919u + 11u;
+  s_visitor.kind = VISITOR_NONE;
+  if (rnd(0, 2) != 0) return;  // 3分に1回くらい
+  s_visitor.kind = rnd(0, 1);
+  s_visitor.start = rnd(3, 30);
+  s_visitor.dur = rnd(9, 14);
+  s_visitor.y = rnd(62, 198);
+  s_visitor.ltr = rnd(0, 1);
+}
+
+// t10 は 0.2 秒単位の時刻
+static bool visitor_at(int t10, GPoint *p) {
+  if (s_visitor.kind == VISITOR_NONE) return false;
+  const int e = t10 - s_visitor.start * 5, total = s_visitor.dur * 5;
+  if (e < 0 || e > total) return false;
+  const int x = -24 + 308 * e / total;
+  *p = GPoint(s_visitor.ltr ? x : 260 - x, s_visitor.y + (s_visitor.kind == VISITOR_SAUCER ? (e % 10 < 5 ? 0 : 1) : 0));
+  return true;
+}
+
+static void draw_visitor(GContext *ctx, int t10) {
+  GPoint c;
+  if (!visitor_at(t10, &c)) return;
+  const int dir = s_visitor.ltr ? 1 : -1;
+  graphics_context_set_stroke_width(ctx, 1);
+  if (s_visitor.kind == VISITOR_SAUCER) {
+    GPoint hull[6] = {GPoint(c.x - 12, c.y), GPoint(c.x - 6, c.y - 4), GPoint(c.x + 6, c.y - 4),
+                      GPoint(c.x + 12, c.y), GPoint(c.x + 6, c.y + 4), GPoint(c.x - 6, c.y + 4)};
+    graphics_context_set_stroke_color(ctx, GColorCadetBlue);
+    draw_poly(ctx, hull, 6, GPointZero);
+    graphics_draw_line(ctx, GPoint(c.x - 12, c.y), GPoint(c.x + 12, c.y));
+    GPoint dome[4] = {GPoint(c.x - 4, c.y - 4), GPoint(c.x - 2, c.y - 8), GPoint(c.x + 2, c.y - 8), GPoint(c.x + 4, c.y - 4)};
+    for (int i = 0; i < 3; i++) graphics_draw_line(ctx, dome[i], dome[i + 1]);
+    graphics_context_set_fill_color(ctx, GColorMelon);
+    for (int i = 0; i < 3; i++) {
+      if ((t10 + i) % 3 == 0) graphics_fill_rect(ctx, GRect(c.x - 7 + i * 6, c.y + 1, 2, 2), 0, GCornerNone);
+    }
+  } else {
+    // 細長い貨物船。後ろでエンジンが光る
+    const int back = c.x - dir * 18, front = c.x + dir * 18;
+    GPoint body[5] = {GPoint(back, c.y - 4), GPoint(front - dir * 5, c.y - 4), GPoint(front, c.y),
+                      GPoint(front - dir * 5, c.y + 4), GPoint(back, c.y + 4)};
+    graphics_context_set_stroke_color(ctx, GColorLiberty);
+    draw_poly(ctx, body, 5, GPointZero);
+    graphics_draw_rect(ctx, GRect(c.x - 7, c.y - 7, 14, 3));
+    graphics_context_set_fill_color(ctx, GColorPictonBlue);
+    for (int i = -2; i <= 2; i++) graphics_fill_rect(ctx, GRect(c.x + i * 5, c.y, 2, 1), 0, GCornerNone);
+    graphics_context_set_fill_color(ctx, t10 % 2 ? GColorOrange : GColorRed);
+    graphics_fill_rect(ctx, GRect(back - dir * 3 - 1, c.y - 2, 3, 5), 0, GCornerNone);
   }
 }
 
@@ -371,6 +450,7 @@ static void draw_siege(GContext *ctx, const Rock *target, int elapsed, int total
 static void update_proc(Layer *layer, GContext *ctx) {
   graphics_context_set_antialiased(ctx, false);
   draw_background(ctx, layer_get_bounds(layer));
+  draw_visitor(ctx, s_now.sec * 5 + s_phase);
 
   const bool animating = s_queue_len > 0 && s_frame >= 1 && s_frame <= FRAMES;
   const int target = animating ? s_queue[0] : TARGET_NONE;
@@ -441,7 +521,8 @@ static void start_fire(void) {
   s_fire_timer = NULL;
   s_phase = 0;
   int elapsed, total;
-  if (siege_target(&elapsed, &total)) s_fire_timer = app_timer_register(FIRE_MS, fire_step, NULL);
+  GPoint p;
+  if (siege_target(&elapsed, &total) || visitor_at(s_now.sec * 5, &p) || visitor_at(s_now.sec * 5 + 4, &p)) s_fire_timer = app_timer_register(FIRE_MS, fire_step, NULL);
 }
 
 static void set_clock(struct tm *t) {
@@ -451,6 +532,7 @@ static void set_clock(struct tm *t) {
   make_rocks(&s_now, &s_big, &s_mid);
   memset(s_small, 0, sizeof(s_small));
   make_smalls(&s_now);
+  make_visitor(&s_now);
   strftime(s_time, sizeof(s_time), clock_is_24h_style() ? "%H:%M" : "%I:%M", t);
   strftime(s_date, sizeof(s_date), "%a %m.%d", t);
   for (char *p = s_date; *p; p++) {
