@@ -20,6 +20,10 @@
 #define FRAMES 6
 #define HIT_FRAME 4
 
+#define MID_LEAD 5       // 分が変わる何秒前から中を撃ち始めるか
+#define BIG_LEAD 10      // 時が変わる何秒前から大を撃ち始めるか
+#define FIRE_MS 200      // 撃ち続けるあいだの弾の動き（1秒を5コマ）
+
 #define POINTS_SMALL 10
 #define POINTS_MID 100
 #define POINTS_BIG 500
@@ -64,6 +68,8 @@ static int s_queue[2];
 static int s_queue_len;
 static int s_frame;
 static AppTimer *s_timer;
+static AppTimer *s_fire_timer;
+static int s_phase;
 
 // ---------- 乱数（同じ時刻なら同じ形と位置になる） ----------
 static uint32_t s_seed;
@@ -112,7 +118,7 @@ static void make_smalls(const Clock *t) {
     Small *sm = &s_small[i];
     for (int tries = 0; tries < 80; tries++) {
       s_seed = (key * 4 + i) * 2246822519u + tries * 97u + 3;
-      const int sec = rnd(4, 56);
+      const int sec = rnd(4, 46);  // 中・大を撃つ時間とは重ねない
       bool clash = false;
       for (int j = 0; j < i; j++) {
         if (abs(used[j] - sec) < 6) clash = true;
@@ -306,6 +312,62 @@ static void draw_attack(GContext *ctx, const Rock *target, int frame) {
   draw_points(ctx, target, target->r == BIG_R ? POINTS_BIG : POINTS_MID, (frame - HIT_FRAME) * 3);
 }
 
+// 分・時が変わる前に、中・大の隕石を狙い続ける。狙っていなければ NULL
+static const Rock *siege_target(int *elapsed, int *total) {
+  const int sec = s_now.sec;
+  const bool big_now = s_now.min == 59 && sec >= 60 - BIG_LEAD;
+  const bool mid_now = sec >= 60 - MID_LEAD;
+  if (big_now && (!mid_now || sec % 2 == 0)) {
+    *elapsed = sec - (60 - BIG_LEAD);
+    *total = BIG_LEAD;
+    return &s_big;
+  }
+  if (mid_now) {
+    *elapsed = sec - (60 - MID_LEAD);
+    *total = MID_LEAD;
+    return &s_mid;
+  }
+  return NULL;
+}
+
+// 撃ち続ける場面: 弾が途切れず飛び、当たったところで火花と破片が散る。隕石は傷むほど色が変わる
+static void draw_siege(GContext *ctx, const Rock *target, int elapsed, int total, int phase) {
+  const int32_t ang = aim(target->c);
+  const int32_t sn = sin_lookup(ang), cs = cos_lookup(ang);
+  const GPoint hit = GPoint(target->c.x - target->r * 8 / 10 * sn / TRIG_MAX_RATIO,
+                            target->c.y + target->r * 8 / 10 * cs / TRIG_MAX_RATIO);
+  const int damage = (elapsed + 1) * 100 / total;
+  const GColor color = damage <= 40 ? COL_ROCK : damage <= 80 ? GColorIcterine : GColorChromeYellow;
+  draw_rock(ctx, target, color, 2);
+
+  draw_ship(ctx, ang, true);
+  const GPoint from = rot(ang, 0, -18);
+  graphics_context_set_fill_color(ctx, COL_SHOT);
+  for (int i = 0; i < 4; i++) {
+    const int pct = (phase * 25 + i * 25) % 100 + 10;
+    if (pct > 100) continue;
+    const GPoint b = GPoint(from.x + (hit.x - from.x) * pct / 100, from.y + (hit.y - from.y) * pct / 100);
+    graphics_fill_rect(ctx, GRect(b.x - 1, b.y - 1, 3, 3), 0, GCornerNone);
+  }
+
+  // 火花（当たった点のまわりを回る）と、はがれて飛ぶ破片
+  graphics_context_set_fill_color(ctx, GColorIcterine);
+  for (int i = 0; i < 4; i++) {
+    const int32_t a = ang + TRIG_MAX_ANGLE / 2 + (i - 2) * TRIG_MAX_ANGLE / 10 + phase * TRIG_MAX_ANGLE / 23;
+    const int d = 4 + (phase + i) % 3 * 3;
+    graphics_fill_rect(ctx, GRect(hit.x + d * sin_lookup(a) / TRIG_MAX_RATIO - 1,
+                                  hit.y - d * cos_lookup(a) / TRIG_MAX_RATIO - 1, 2, 2), 0, GCornerNone);
+  }
+  graphics_context_set_stroke_color(ctx, GColorOrange);
+  graphics_context_set_stroke_width(ctx, 1);
+  for (int i = 0; i < 2; i++) {
+    const int32_t a = ang + TRIG_MAX_ANGLE / 2 + (i ? 1 : -1) * TRIG_MAX_ANGLE / 7;
+    const int d = 6 + ((phase + elapsed * 2 + i * 2) % 5) * 4;
+    const GPoint c = GPoint(hit.x + d * sin_lookup(a) / TRIG_MAX_RATIO, hit.y - d * cos_lookup(a) / TRIG_MAX_RATIO);
+    graphics_draw_rect(ctx, GRect(c.x - 1, c.y - 1, 3, 3));
+  }
+}
+
 static void update_proc(Layer *layer, GContext *ctx) {
   graphics_context_set_antialiased(ctx, false);
   draw_background(ctx, layer_get_bounds(layer));
@@ -338,7 +400,13 @@ static void update_proc(Layer *layer, GContext *ctx) {
   if (animating) {
     draw_attack(ctx, target == TARGET_BIG ? big : mid, s_frame);
   } else {
-    draw_ship(ctx, deg(s_now.sec * 60), false);
+    int elapsed, total;
+    const Rock *siege = siege_target(&elapsed, &total);
+    if (siege) {
+      draw_siege(ctx, siege, elapsed, total, s_phase);
+    } else {
+      draw_ship(ctx, deg(s_now.sec * 60), false);
+    }
   }
 
   char buf[16];
@@ -361,6 +429,21 @@ static void anim_step(void *data) {
   if (s_queue_len > 0) s_timer = app_timer_register(FRAME_MS, anim_step, NULL);
 }
 
+static void fire_step(void *data) {
+  s_fire_timer = NULL;
+  s_phase++;
+  layer_mark_dirty(s_layer);
+  if (s_phase < 4) s_fire_timer = app_timer_register(FIRE_MS, fire_step, NULL);
+}
+
+static void start_fire(void) {
+  if (s_fire_timer) app_timer_cancel(s_fire_timer);
+  s_fire_timer = NULL;
+  s_phase = 0;
+  int elapsed, total;
+  if (siege_target(&elapsed, &total)) s_fire_timer = app_timer_register(FIRE_MS, fire_step, NULL);
+}
+
 static void set_clock(struct tm *t) {
   const bool new_minute = t->tm_min != s_now.min || t->tm_hour != s_now.hour || t->tm_yday != s_now.yday;
   s_now = (Clock){.hour = t->tm_hour, .min = t->tm_min, .sec = t->tm_sec, .yday = t->tm_yday};
@@ -379,9 +462,12 @@ static void tick_handler(struct tm *t, TimeUnits changed) {
   const bool new_minute = t->tm_min != s_now.min || t->tm_hour != s_now.hour || t->tm_yday != s_now.yday;
   if (!new_minute) {  // 秒だけ: 自機が回る
     s_now.sec = t->tm_sec;
+    start_fire();
     layer_mark_dirty(s_layer);
     return;
   }
+  if (s_fire_timer) app_timer_cancel(s_fire_timer);
+  s_fire_timer = NULL;
   s_prev = s_now;
   s_old_big = s_big;
   s_old_mid = s_mid;
@@ -431,6 +517,7 @@ static void deinit(void) {
   tick_timer_service_unsubscribe();
   battery_state_service_unsubscribe();
   if (s_timer) app_timer_cancel(s_timer);
+  if (s_fire_timer) app_timer_cancel(s_fire_timer);
   window_destroy(s_window);
   fonts_unload_custom_font(s_f16);
   fonts_unload_custom_font(s_f8);
