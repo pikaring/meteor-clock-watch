@@ -1,0 +1,39 @@
+{
+  "name": "meteor-clock",
+  "author": "pikaring",
+  "version": "1.0.0",
+  "keywords": [
+    "pebble-app"
+  ],
+  "private": true,
+  "dependencies": {},
+  "pebble": {
+    "displayName": "Meteor Clock",
+    "uuid": "5d0c7a3e-2b8f-4c1e-9a6d-3f7e1b2c4d58",
+    "sdkVersion": "3",
+    "enableMultiJS": false,
+    "targetPlatforms": [
+      "gabbro"
+    ],
+    "watchapp": {
+      "watchface": true
+    },
+    "messageKeys": [],
+    "resources": {
+      "media": [
+        {
+          "type": "font",
+          "name": "FONT_PIXEL_32",
+          "file": "fonts/PressStart2P.ttf",
+          "characterRegex": "[0-9:]"
+        },
+        {
+          "type": "font",
+          "name": "FONT_PIXEL_8",
+          "file": "fonts/PressStart2P.ttf",
+          "characterRegex": "[0-9A-Z +.]"
+        }
+      ]
+    }
+  }
+}
