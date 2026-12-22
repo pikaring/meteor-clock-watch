@@ -286,31 +286,32 @@ static void draw_points(GContext *ctx, const Rock *rock, int points, int rise) {
   draw_text(ctx, buf, s_f8, GPoint(rock->c.x, rock->c.y - rock->r - 8 - rise), 8, COL_SHOT);
 }
 
-// 小さい隕石: 自機が向いた秒に撃ち、次の秒まで破片が残る
-static void draw_smalls(GContext *ctx, int sec, bool ship_free) {
+// 小さい隕石: 自機が向いた秒に撃ち、1秒ほどかけて破片が散る。t10 は 0.2 秒単位の時刻
+static void draw_smalls(GContext *ctx, int t10, bool ship_free) {
   for (int i = 0; i < SMALL_N; i++) {
     const Small *sm = &s_small[i];
-    if (sm->sec < 0 || sec < sm->spawn) continue;
-    if (sec < sm->sec) {  // 飛んでくる途中
+    if (sm->sec < 0 || t10 < sm->spawn * 5) continue;
+    const int hit = sm->sec * 5;
+    if (t10 < hit) {  // 飛んでくる途中
       Rock r = sm->rock;
-      const int k = (sec - sm->spawn) * 100 / (sm->sec - sm->spawn);
+      const int k = (t10 - sm->spawn * 5) * 100 / (hit - sm->spawn * 5);
       r.c = GPoint(sm->from.x + (sm->rock.c.x - sm->from.x) * k / 100,
                    sm->from.y + (sm->rock.c.y - sm->from.y) * k / 100);
       draw_rock(ctx, &r, COL_SMALL, 1);
       continue;
     }
-    if (sec == sm->sec) {
-      if (ship_free) {  // 弾
-        const GPoint from = rot(aim(sm->rock.c), 0, -17);
-        graphics_context_set_stroke_color(ctx, COL_SHOT);
-        graphics_context_set_stroke_width(ctx, 2);
-        graphics_draw_line(ctx, from, sm->rock.c);
-      }
-      draw_burst(ctx, &sm->rock, 60, GColorChromeYellow, true);
-      draw_points(ctx, &sm->rock, POINTS_SMALL, 0);
-    } else if (sec == sm->sec + 1) {
-      draw_burst(ctx, &sm->rock, 120, GColorWindsorTan, false);
+    const int e = t10 - hit;
+    if (e > 6) continue;
+    if (e == 0 && ship_free) {  // 弾
+      const GPoint from = rot(aim(sm->rock.c), 0, -17);
+      graphics_context_set_stroke_color(ctx, COL_SHOT);
+      graphics_context_set_stroke_width(ctx, 2);
+      graphics_draw_line(ctx, from, sm->rock.c);
     }
+    static const int spread[] = {30, 55, 75, 95, 110, 125, 140};
+    draw_burst(ctx, &sm->rock, spread[e], e <= 2 ? GColorChromeYellow : e <= 4 ? GColorOrange : GColorWindsorTan,
+               e <= 3);
+    if (e <= 4) draw_points(ctx, &sm->rock, POINTS_SMALL, e * 2);
   }
 }
 
@@ -466,7 +467,7 @@ static void update_proc(Layer *layer, GContext *ctx) {
   }
   if (target != TARGET_MID) draw_rock(ctx, mid, COL_ROCK, 2);
 
-  draw_smalls(ctx, s_now.sec, !animating);
+  draw_smalls(ctx, s_now.sec * 5 + s_phase, !animating);
 
   // スコアは命中したコマで加算する
   int score = score_of(&s_now, kills_small(s_now.sec));
@@ -485,7 +486,7 @@ static void update_proc(Layer *layer, GContext *ctx) {
     if (siege) {
       draw_siege(ctx, siege, elapsed, total, s_phase);
     } else {
-      draw_ship(ctx, deg(s_now.sec * 60), false);
+      draw_ship(ctx, deg(s_now.sec * 60 + s_phase * 12), false);
     }
   }
 
@@ -520,9 +521,7 @@ static void start_fire(void) {
   if (s_fire_timer) app_timer_cancel(s_fire_timer);
   s_fire_timer = NULL;
   s_phase = 0;
-  int elapsed, total;
-  GPoint p;
-  if (siege_target(&elapsed, &total) || visitor_at(s_now.sec * 5, &p) || visitor_at(s_now.sec * 5 + 4, &p)) s_fire_timer = app_timer_register(FIRE_MS, fire_step, NULL);
+  s_fire_timer = app_timer_register(FIRE_MS, fire_step, NULL);  // つねに 0.2 秒ごとに書き換える
 }
 
 static void set_clock(struct tm *t) {
@@ -548,8 +547,7 @@ static void tick_handler(struct tm *t, TimeUnits changed) {
     layer_mark_dirty(s_layer);
     return;
   }
-  if (s_fire_timer) app_timer_cancel(s_fire_timer);
-  s_fire_timer = NULL;
+  start_fire();
   s_prev = s_now;
   s_old_big = s_big;
   s_old_mid = s_mid;
